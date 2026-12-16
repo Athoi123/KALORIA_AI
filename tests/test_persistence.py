@@ -1,4 +1,6 @@
-import json
+import tempfile
+from unittest.mock import patch
+from tools import persistence
 import unittest
 from pathlib import Path
 
@@ -7,6 +9,13 @@ from tools.persistence import save_profile, load_profile, save_food_log, build_p
 
 class PersistenceTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        isolated = patch.multiple(persistence, DATA_DIR=folder, PROFILES_PATH=folder/"profiles.json",
+                                  FOOD_LOGS_PATH=folder/"logs.json", _get_supabase_client=lambda: None)
+        isolated.start()
+        self.addCleanup(isolated.stop)
         self.profile = {
             "name": "Ava",
             "email": "ava@example.com",
