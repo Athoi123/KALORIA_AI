@@ -222,3 +222,20 @@ input[type="number"] { -moz-appearance: textfield; }
 /* Avatar Upload styling */
 .avatar-container { position: relative; cursor: pointer; }
 .avatar-container:hover::after { content: "Edit"; position: absolute; top:0; left:0; right:0; bottom:0; background: rgba(0,0,0,0.5); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 0.8rem; }
+
+#auth-screen, #profile-modal { overflow-y:auto; padding:1rem; }
+#auth-screen > div, #profile-modal > div { margin:auto; max-width:100%; }
+.content-area, .content-area * { min-width:0; overflow-wrap:anywhere; }
+@media (max-width: 900px) {
+    #app-dashboard { grid-template-columns:1fr; height:auto; }
+    .sidebar, .content-area { height:auto; }
+    .sidebar .logo { margin-bottom:1rem; }
+    .menu { display:grid; grid-template-columns:repeat(2,1fr); }
+    .metrics-row, .widgets-row, .grid-columns { grid-template-columns:1fr; }
+    .topbar, .top-stats { flex-wrap:wrap; gap:.5rem; }
+    .chat-container { height:70dvh; }
+}
+@media (max-width: 500px) {
+    .form-grid, .action-grid { grid-template-columns:1fr; }
+    .glass-panel { padding:1rem; }
+}
