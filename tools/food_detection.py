@@ -20,7 +20,7 @@ from tools.gemini_fallback import generate_with_fallback
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-USDA_API_KEY = os.getenv("USDA_API_KEY")
+USDA_API_KEY = os.getenv("USDA_API_KEY") or "DEMO_KEY"
 
 GEMINI_MODEL = "gemini-3.8-flash"
 USDA_BASE_URL = "https://api.nal.usda.gov/fdc/v1"
@@ -622,6 +622,8 @@ def _find_best_usda_food(
     candidates = {}
 
     for term in unique_terms[:3]:
+        if candidates and USDA_API_KEY == "DEMO_KEY":
+            break
 
         try:
             foods = _search_usda(term)
@@ -665,6 +667,15 @@ def _find_best_usda_food(
         key=lambda item: item["score"],
         reverse=True,
     )
+
+    # Search responses often include every required nutrient already.
+    top = ranked[0]["food"]
+    try:
+        _calculate_nutrition(top, 100)
+    except LookupError:
+        pass
+    else:
+        return top
 
     # Fetch full details for the best few candidates.
     best_candidates = ranked[:3]

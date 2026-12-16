@@ -11,9 +11,7 @@ def estimate_calories(food_name: str, weight_g: int = 100) -> dict:
     Output: dict with calories, protein, carbs, fat
     """
     print(f"[Tool: calorie_estimator] Searching USDA DB for {weight_g}g of {food_name}")
-    api_key = os.getenv("USDA_API_KEY")
-    if not api_key:
-        return {"error": "USDA not configured"}
+    api_key = os.getenv("USDA_API_KEY") or "DEMO_KEY"
     try:
         response = requests.get("https://api.nal.usda.gov/fdc/v1/foods/search",
                                 params={"query":food_name, "pageSize":1},
