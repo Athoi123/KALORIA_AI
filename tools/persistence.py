@@ -1,4 +1,7 @@
 import json
+import hashlib
+import secrets
+import hmac
 import os
 import re
 import uuid
@@ -42,19 +45,38 @@ def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+class StorageError(Exception):
+    pass
+
+
 def _get_supabase_client():
-    url = os.environ.get("SUPABASE_URL")
-    key = (
-        os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
-        or os.environ.get("SUPABASE_KEY")
-        or os.environ.get("SUPABASE_ANON_KEY")
-    )
-    if not url or not key:
-        return None
-    try:
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY")
+    if url and key:
         return create_client(url, key)
-    except Exception:
-        return None
+    if os.getenv("VERCEL") or url or key:
+        raise StorageError("Missing database configuration")
+    return None
+
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600000)
+    return f"pbkdf2_sha256$600000${salt}${digest.hex()}"
+
+
+def matches(record, password):
+    encoded = record.get("password_hash")
+    if not encoded:
+        return bool(password and record.get("password") == password)
+    try:
+        scheme, rounds, salt, expected = encoded.split("$")
+        if scheme != "pbkdf2_sha256" or rounds != "600000":
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), int(rounds))
+        return hmac.compare_digest(expected, actual.hex())
+    except (ValueError, TypeError):
+        return False
 
 
 def validate_password(password: str) -> bool:
@@ -74,7 +96,7 @@ def build_profile_record(profile: Dict[str, Any]) -> Dict[str, Any]:
         "id": profile.get("id") or profile.get("user_id") or str(uuid.uuid4()),
         "name": profile.get("name", "User"),
         "email": email,
-        "password": profile.get("password", ""),
+        "password_hash": profile.get("password_hash") or hash_password(profile["password"]),
         "age": int(profile.get("age", 0) or 0),
         "weight": int(profile.get("weight", 0) or 0),
         "job": profile.get("job", "desk_job"),
@@ -85,7 +107,7 @@ def build_profile_record(profile: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
-def save_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+def save_profile(profile: Dict[str, Any], *, update=False) -> Dict[str, Any]:
     record = build_profile_record(profile)
     email = record["email"]
 
@@ -96,16 +118,21 @@ def save_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
                 "id": record["id"],
                 "email": email,
                 "name": record["name"],
+                "password_hash": record["password_hash"],
                 "age": record["age"],
                 "weight": record["weight"],
                 "job": record["job"],
                 "condition": record["condition"],
                 "updated_at": record["updated_at"],
             }
-            client.table("profiles").upsert(payload, on_conflict="email").execute()
+            table = client.table("profiles")
+            if update:
+                table.update(payload).eq("id", record["id"]).execute()
+            else:
+                table.insert(payload).execute()
             return {"success": True, "source": "supabase", "profile": record}
-    except Exception:
-        pass
+    except Exception as exc:
+        raise StorageError() from exc
 
     profiles = _read_json(PROFILES_PATH, {})
     if not isinstance(profiles, dict):
@@ -125,10 +152,9 @@ def load_profile(email: str) -> Optional[Dict[str, Any]]:
         if client:
             result = client.table("profiles").select("*").eq("email", email_key).limit(1).execute()
             rows = getattr(result, "data", []) or []
-            if rows:
-                return rows[0]
-    except Exception:
-        pass
+            return rows[0] if rows else None
+    except Exception as exc:
+        raise StorageError() from exc
 
     profiles = _read_json(PROFILES_PATH, {})
     if isinstance(profiles, dict):
@@ -138,6 +164,7 @@ def load_profile(email: str) -> Optional[Dict[str, Any]]:
 
 def save_food_log(payload: Dict[str, Any]) -> Dict[str, Any]:
     log_entry = {
+        "user_id": payload.get("user_id"),
         "id": payload.get("id") or str(uuid.uuid4()),
         "user_email": str(payload.get("user_email", "")).strip().lower(),
         "food_name": payload.get("food_name", "Unknown Food"),
@@ -153,8 +180,8 @@ def save_food_log(payload: Dict[str, Any]) -> Dict[str, Any]:
         if client and log_entry["user_email"]:
             client.table("food_logs").insert(log_entry).execute()
             return {"success": True, "source": "supabase", **log_entry}
-    except Exception:
-        pass
+    except Exception as exc:
+        raise StorageError() from exc
 
     logs = _read_json(FOOD_LOGS_PATH, [])
     if not isinstance(logs, list):
@@ -174,10 +201,9 @@ def get_user_food_logs(email: str):
         if client:
             result = client.table("food_logs").select("*").eq("user_email", email_key).execute()
             rows = getattr(result, "data", []) or []
-            if rows:
-                return rows
-    except Exception:
-        pass
+            return rows
+    except Exception as exc:
+        raise StorageError() from exc
 
     logs = _read_json(FOOD_LOGS_PATH, [])
     if not isinstance(logs, list):

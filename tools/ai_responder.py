@@ -18,7 +18,7 @@ def _get_client():
 
     return genai.Client(
         api_key=api_key,
-        http_options=genai.types.HttpOptions(timeout=60000),
+        http_options=genai.types.HttpOptions(timeout=15000, retry_options=genai.types.HttpRetryOptions(attempts=1)),
     )
 
 
@@ -44,6 +44,8 @@ def process_chat(
     weight = (context or {}).get("weight", "unknown")
     job = (context or {}).get("job", "unknown")
 
+    if not os.getenv("GEMINI_API_KEY"):
+        return {"status":"error","reply":"Diet Coach is not configured. Please contact the site owner.", "gamification_points_earned":0}
     try:
         client = _get_client()
 
@@ -89,7 +91,7 @@ def process_chat(
         }
 
     except Exception as e:
-        print(f"Error in ai_responder: {e}")
+        print(f"Error in ai_responder: {type(e).__name__}")
 
         return {
             "status": "error",
