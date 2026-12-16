@@ -6,15 +6,9 @@ next model in the chain is tried. Override the chain with GEMINI_MODELS
 """
 
 import os
-import time
 
-DEFAULT_MODELS = [
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-    "gemini-3.8-flash",
-]
+
+DEFAULT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
 
 _RETRYABLE = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "TIMEOUT", "TIMED OUT", "DEADLINE", "404", "NOT_FOUND")
 
@@ -30,22 +24,15 @@ def generate_with_fallback(client, contents, config=None):
     last_error = None
 
     for model in model_chain():
-        for attempt in range(2):
-            try:
-                kwargs = {"model": model, "contents": contents}
-                if config is not None:
-                    kwargs["config"] = config
-                response = client.models.generate_content(**kwargs)
-                print(f"[Gemini] answered by {model}")
-                return response
-            except Exception as exc:
-                last_error = exc
-                text = str(exc).upper()
-                if not any(code in text for code in _RETRYABLE):
-                    raise
-                # Quota/not-found won't recover by retrying the same model.
-                if "429" in text or "RESOURCE_EXHAUSTED" in text or "404" in text:
-                    break
-                time.sleep(1.5 * (attempt + 1))
-
-    raise RuntimeError(f"All Gemini models failed: {last_error}")
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+            if not (getattr(response, "parsed", None) or (response.text or "").strip()):
+                raise ValueError("Empty model response")
+            return response
+        except Exception as exc:
+            last_error = exc
+            code = getattr(exc,"code",None)
+            print(f"Gemini {model}: {type(exc).__name__} ({code})")
+            if not any(token in str(exc).upper() for token in _RETRYABLE) and code not in (404,429,500,502,503,504):
+                raise
+    raise RuntimeError("No available Gemini model") from last_error

@@ -20,18 +20,65 @@ async function apiRequest(path, payload = null) {
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok || data.status === 'error') {
-        throw new Error(data.message || 'Request failed.');
+        throw new Error(data.reply || data.message || (typeof data.detail === 'string' && data.detail) || 'Request failed.');
     }
 
     return data;
 }
 
-function stripPassword(profile) {
-    if (!profile) return null;
-    const copy = { ...profile };
-    delete copy.password;
-    return copy;
+// Remove passwords cached by earlier releases.
+localStorage.removeItem('kaloria_profile');
+localStorage.removeItem('kaloria_current_user');
+const el = id => document.getElementById(id);
+let entries = [];
+const key = name => 'kaloria:' + currentUser.email + ':' + name;
+const day = date => Date.UTC(date.getFullYear(),date.getMonth(),date.getDate()) / 86400000;
+
+function refreshMeals() {
+    const today = day(new Date());
+    foodHistory = entries.filter(row => day(new Date(row.logged_at)) === today)
+        .map(row => ({name:row.food_name, cals:row.calories}));
+    consumedCals = foodHistory.reduce((sum,row) => sum + row.cals,0);
+    if (consumedCals < dailyGoal) dailyGoalMet = false;
+    const days = new Set(entries.map(row => day(new Date(row.logged_at))));
+    let count = 0;
+    for (let d = days.has(today) ? today : today-1; days.has(d); d--) count++;
+    el('dash-streak').innerText = count;
+    el('dash-coins').innerText = Number(localStorage.getItem(key('xp')) || 0);
+    for (const n of [7,30]) {
+        const start = localStorage.getItem(key('goal'+n));
+        if (start) {
+            const progress = Math.min(count, today-Number(start)+Number(days.has(today)), n);
+            el('streak-'+n+'-btn').innerText = progress >= n ? 'Completed' : progress+' / '+n+' days';
+        }
+    }
+    updateDashboardStats();
 }
+
+async function logMeal(meal, points, button) {
+    if (button.disabled) return false;
+    button.disabled = true;
+    try {
+        const data = {user_email:currentUser.email, food_name:meal.food_name};
+        for (const field of ['calories','protein','carbs','fat']) {
+            data[field] = Math.round(Number(meal[field] ?? (field === 'calories' ? NaN : 0)));
+            if (!Number.isFinite(data[field]) || data[field] < 0) throw Error('Invalid nutrition data.');
+        }
+        const result = await apiRequest('/api/food-log', data);
+        entries.push(result.data);
+        localStorage.setItem(key('xp'), Number(localStorage.getItem(key('xp')) || 0)+points);
+        refreshMeals();
+        return true;
+    } catch (err) {
+        alert(err.message);
+        return false;
+    } finally { button.disabled = false; }
+}
+
+el('logout').onclick = async () => {
+    try { await apiRequest('/api/auth/logout', {}); location.reload(); }
+    catch (err) { alert(err.message); }
+};
 
 // --- CORE FUNCTIONS ---
 function updateDashboardStats() {
@@ -60,12 +107,10 @@ function updateDashboardStats() {
     } else {
         historyList.innerHTML = '';
         foodHistory.forEach((item) => {
-            historyList.innerHTML += `
-                <div class="history-item">
-                    <span>${item.name}</span>
-                    <span class="mono-text">${item.cals} kcal</span>
-                </div>
-            `;
+            const row = document.createElement('div');
+            row.className = 'history-item';
+            row.textContent = item.name + ' · ' + item.cals + ' kcal';
+            historyList.append(row);
         });
     }
 }
@@ -139,10 +184,11 @@ if (authLoginPanel && authRegisterPanel) {
     });
 }
 
-function enterDashboard(userParams) {
+async function enterDashboard(userParams) {
     currentUser = userParams;
-    localStorage.setItem('kaloria_current_user', JSON.stringify(currentUser));
-
+    entries = (await apiRequest('/api/food-log')).data;
+    refreshMeals();
+    el('auth-password').value = el('reg-password').value = '';
     document.getElementById('dash-name').innerText = currentUser.name || 'User';
     document.getElementById('dash-mode').innerText = currentUser.condition && currentUser.condition !== 'none'
         ? `${currentUser.condition.toUpperCase()} MODE`
@@ -153,7 +199,7 @@ function enterDashboard(userParams) {
         alertElement.innerText = `Active ${currentUser.condition} protocol. Adjusting iron, folic acid, and daily caloric recommendations for optimal health.`;
     }
 
-    const savedAvatar = localStorage.getItem('kaloria_avatar');
+    const savedAvatar = localStorage.getItem(key('avatar'));
     if (savedAvatar) {
         document.getElementById('sidebar-avatar').src = savedAvatar;
     }
@@ -182,9 +228,7 @@ async function handleLogin() {
     try {
         const response = await apiRequest('/api/auth/login', { email, password: pass });
         const profile = response.data;
-        profile.password = pass;
-        localStorage.setItem('kaloria_profile', JSON.stringify(profile));
-        enterDashboard(profile);
+        await enterDashboard(profile);
     } catch (error) {
         alert(error.message || 'Incorrect email or password.');
     }
@@ -207,9 +251,7 @@ async function handleRegister() {
     try {
         const response = await apiRequest('/api/auth/register', { name, email, password, age, weight, job, condition });
         const profile = response.data;
-        profile.password = password;
-        localStorage.setItem('kaloria_profile', JSON.stringify(profile));
-        enterDashboard(profile);
+        await enterDashboard(profile);
     } catch (error) {
         alert(error.message || 'Could not create your profile.');
     }
@@ -272,16 +314,14 @@ async function saveProfileChanges() {
         weight,
         job,
         condition,
-        password: currentUser?.password || ''
+        
     };
 
     try {
         const response = await apiRequest('/api/auth/update-profile', updatedProfile);
         const profile = response.data;
-        profile.password = updatedProfile.password;
-        localStorage.setItem('kaloria_profile', JSON.stringify(profile));
         document.getElementById('profile-modal').style.display = 'none';
-        enterDashboard(profile);
+        await enterDashboard(profile);
     } catch (error) {
         alert(error.message || 'Saving profile failed.');
     }
@@ -303,37 +343,18 @@ document.getElementById('quick-log').addEventListener('click', async () => {
             weight_g: weightG
         });
 
-        const finalCals = response.data.calories;
-        consumedCals += finalCals;
-        foodHistory.push({ name: `${foodName} (${weightG}g)`, cals: finalCals });
-
-        if (currentUser && currentUser.email) {
-            await apiRequest('/api/food-log', {
-                user_email: currentUser.email,
-                food_name: foodName,
-                calories: finalCals,
-                protein: 0,
-                carbs: 0,
-                fat: 0
-            });
-        }
-
-        document.getElementById('dash-coins').innerText = parseInt(document.getElementById('dash-coins').innerText, 10) + 10;
-        updateDashboardStats();
+        await logMeal({...response.data,food_name:foodName+' ('+weightG+'g)'},10,el('quick-log'));
     } catch (error) {
         alert(error.message || 'USDA lookup failed.');
     }
 });
 
-document.getElementById('streak-7-btn').addEventListener('click', () => {
-    alert('7-Day Streak Initiated! Stay consistent to earn your reward.');
-    document.getElementById('dash-streak').innerText = '0';
-});
-
-document.getElementById('streak-30-btn').addEventListener('click', () => {
-    alert('30-Day Routine Initiated! Hardcore mode activated.');
-    document.getElementById('dash-streak').innerText = '0';
-});
+for (const n of [7,30]) {
+    el('streak-'+n+'-btn').onclick = () => {
+        if (!localStorage.getItem(key('goal'+n))) localStorage.setItem(key('goal'+n), day(new Date()));
+        refreshMeals();
+    };
+}
 
 document.getElementById('avatar-upload').addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
@@ -342,7 +363,7 @@ document.getElementById('avatar-upload').addEventListener('change', (e) => {
         reader.onloadend = () => {
             const base64Str = reader.result;
             document.getElementById('sidebar-avatar').src = base64Str;
-            localStorage.setItem('kaloria_avatar', base64Str);
+            localStorage.setItem(key('avatar'), base64Str);
         };
         reader.readAsDataURL(file);
     }
@@ -351,19 +372,34 @@ document.getElementById('avatar-upload').addEventListener('change', (e) => {
 const fileInput = document.getElementById('food-image-input');
 const fileName = document.getElementById('file-name');
 const analyzeBtn = document.getElementById('analyze-vision-btn');
-let selectedFileBase64 = null;
+let scan = null;
+async function compact(file) {
+    if (file.size <= 3500000) return file;
+    const img = await createImageBitmap(file);
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1,1600/Math.max(img.width,img.height));
+    canvas.width = Math.max(1,Math.round(img.width*scale));
+    canvas.height = Math.max(1,Math.round(img.height*scale));
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+    img.close();
+    const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.85));
+    if (!blob || blob.size > 4000000) throw Error('Choose a smaller photo.');
+    return blob;
+}
 
 fileInput.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
         const file = e.target.files[0];
+        scan = null;
+        el('scan-results').style.display = 'none';
         fileName.innerText = file.name;
         analyzeBtn.disabled = false;
 
         const reader = new FileReader();
         reader.onloadend = () => {
-            selectedFileBase64 = reader.result;
+            if (file !== fileInput.files[0]) return;
             const preview = document.getElementById('food-preview');
-            preview.src = selectedFileBase64;
+            preview.src = reader.result;
             preview.style.display = 'block';
         };
         reader.readAsDataURL(file);
@@ -383,7 +419,10 @@ analyzeBtn.addEventListener('click', async () => {
     try {
         // The browser sets the multipart Content-Type/boundary itself.
         const formData = new FormData();
-        formData.append('file', selectedFile);
+        analyzeBtn.disabled = fileInput.disabled = true;
+        scan = null;
+        resultsBox.style.display = 'none';
+        formData.append('file', await compact(selectedFile), 'meal.jpg');
         const response = await fetch('/api/scan-food', { method: 'POST', body: formData });
         const result = await response.json();
 
@@ -395,6 +434,7 @@ analyzeBtn.addEventListener('click', async () => {
 
         resultsBox.style.display = 'block';
         if (result.status === 'success') {
+            scan = result;
             document.getElementById('scan-food-name').innerText = result.food_name;
             document.getElementById('scan-calories').innerText = result.calories;
             document.getElementById('scan-protein').innerText = `${result.protein}g`;
@@ -415,38 +455,21 @@ analyzeBtn.addEventListener('click', async () => {
         console.error('Neural scan failed:', error);
         alert('Neural scan failed.');
     } finally {
+        analyzeBtn.disabled = fileInput.disabled = false;
         analyzeBtn.innerHTML = 'INITIALIZE SCAN';
     }
 });
 
 
 document.getElementById('confirm-log-btn').addEventListener('click', async () => {
-    const identifiedFood = document.getElementById('scan-food-name').innerText;
-    const addCals = parseInt(document.getElementById('scan-calories').innerText, 10);
-
-    consumedCals += addCals;
-    foodHistory.push({ name: identifiedFood, cals: addCals });
-    if (currentUser && currentUser.email) {
-        try {
-            await apiRequest('/api/food-log', {
-                user_email: currentUser.email,
-                food_name: identifiedFood,
-                calories: addCals,
-                protein: parseInt(document.getElementById('scan-protein').innerText, 10) || 0,
-                carbs: Math.round(parseFloat(document.getElementById('scan-carbs').innerText)) || 0,
-                fat: Math.round(parseFloat(document.getElementById('scan-fat').innerText)) || 0
-            });
-        } catch (error) {
-            console.error('Meal log persistence failed:', error);
-        }
-    }
-
-    updateDashboardStats();
+    if (!scan || !(await logMeal(scan,50,el('confirm-log-btn')))) return;
+    scan = null;
+    fileInput.value = '';
     document.getElementById('scan-results').style.display = 'none';
     document.getElementById('food-preview').style.display = 'none';
     fileName.innerText = 'No file selected';
     analyzeBtn.disabled = true;
-    document.getElementById('dash-coins').innerText = parseInt(document.getElementById('dash-coins').innerText, 10) + 50;
+
     document.querySelector('[data-target="home"]').click();
 });
 
@@ -454,43 +477,31 @@ const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-chat-btn');
 const history = document.getElementById('chat-history');
 
+function message(role, text) {
+    const row = document.createElement('div');
+    row.className = 'chat-msg '+role;
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-bubble';
+    bubble.style.whiteSpace = 'pre-wrap';
+    bubble.textContent = text;
+    row.append(bubble);
+    history.append(row);
+    history.scrollTop = history.scrollHeight;
+}
 async function sendChat() {
     const text = chatInput.value.trim();
-    if (!text) return;
-
-    history.innerHTML += `
-        <div class="chat-msg user">
-            <div class="msg-bubble">${text}</div>
-        </div>
-    `;
+    if (!text || sendBtn.disabled) return;
+    sendBtn.disabled = true;
+    message('user',text);
     chatInput.value = '';
-    history.scrollTop = history.scrollHeight;
-
     try {
-        const response = await fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                user_message: text,
-                user_profile: currentUser || {}
-            })
-        });
-        const data = await response.json();
-
-        history.innerHTML += `
-            <div class="chat-msg bot">
-                <div class="msg-bubble">${(data.reply || 'No answer available.').replace(/\n/g, '<br>')}</div>
-            </div>
-        `;
-        history.scrollTop = history.scrollHeight;
+        const {age,weight,job,condition} = currentUser;
+        const result = await apiRequest('/api/chat',{user_message:text,user_profile:{age,weight,job,condition}});
+        message('bot',result.reply);
     } catch (error) {
-        console.error(error);
-        history.innerHTML += `
-            <div class="chat-msg bot">
-                <div class="msg-bubble" style="color:var(--warning)">Connection error. Cannot reach AI Core.</div>
-            </div>
-        `;
-    }
+        message('bot',error.message);
+        if (!chatInput.value) chatInput.value = text;
+    } finally { sendBtn.disabled = false; }
 }
 
 sendBtn.addEventListener('click', sendChat);

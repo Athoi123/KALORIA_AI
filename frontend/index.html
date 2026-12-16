@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=JetBrains+Mono&display=swap" rel="stylesheet">
     <!-- Phosphor Icons -->
-    <script src="https://unpkg.com/@phosphor-icons/web"></script>
+    <script defer src="https://unpkg.com/@phosphor-icons/web"></script>
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="dark-theme">
@@ -108,15 +108,15 @@
                     <span class="mono-text neon-text small" id="dash-mode">Normal Mode</span>
                 </div>
             </div>
-            <button class="btn btn-secondary fluid" onclick="location.reload()"><i class="ph ph-sign-out"></i> Reboot</button>
+            <button class="btn btn-secondary fluid" id="logout"><i class="ph ph-sign-out"></i> Sign out</button>
         </aside>
 
         <main class="content-area">
             <header class="topbar glass-panel">
                 <h2 id="view-title">Command Center</h2>
                 <div class="top-stats">
-                    <div class="pill"><i class="ph ph-coin neon-text"></i> <span id="dash-coins">150</span> XP</div>
-                    <div class="pill"><i class="ph ph-fire text-orange"></i> <span id="dash-streak">4</span> Days</div>
+                    <div class="pill"><i class="ph ph-coin neon-text"></i> <span id="dash-coins">0</span> XP</div>
+                    <div class="pill"><i class="ph ph-fire text-orange"></i> <span id="dash-streak">0</span> Days</div>
                 </div>
             </header>
 
@@ -223,11 +223,11 @@
             <div class="view-container" id="view-rewards" style="display: none;">
                 <div class="3d-card">
                     <h2>The Vault (Gamification)</h2>
-                    <p class="text-muted">Exchange Health XP for premium recipes and routines.</p>
+                    <p class="text-muted">Log at least one meal each day to build your streak.</p>
                     <div class="grid-columns margin-top">
                         <div class="reward-item glass-panel flex-center direction-col">
                             <i class="ph-fill ph-book-open"></i>
-                            <h4>Premium Keto Guide</h4>
+                            <h4>7-Day Streak</h4>
                             <button class="btn btn-secondary small-btn" id="streak-7-btn">Start 7-Day Streak</button>
                         </div>
                         <div class="reward-item glass-panel flex-center direction-col">

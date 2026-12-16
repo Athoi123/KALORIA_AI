@@ -20,12 +20,12 @@ from tools.gemini_fallback import generate_with_fallback
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-USDA_API_KEY = os.getenv("USDA_API_KEY")
+USDA_API_KEY = os.getenv("USDA_API_KEY") or "DEMO_KEY"
 
 GEMINI_MODEL = "gemini-3.8-flash"
 USDA_BASE_URL = "https://api.nal.usda.gov/fdc/v1"
 
-REQUEST_TIMEOUT = 20
+REQUEST_TIMEOUT = 6
 
 
 # ============================================================
@@ -88,7 +88,7 @@ def _get_gemini_client():
 
     return genai.Client(
         api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=75000),
+        http_options=types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1)),
     )
 
 
@@ -184,55 +184,26 @@ Be conservative when uncertain.
 """
 
 
-    last_error = None
+    response = generate_with_fallback(
+        client,
+        [prompt, img],
+        types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=FoodVisionResult,
+            temperature=0.1,
+        ),
+    )
 
-    for attempt in range(3):
-        try:
-            response = generate_with_fallback(
-                client,
-                [prompt, img],
-                types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=FoodVisionResult,
-                    temperature=0.1,
-                ),
-            )
+    if getattr(response, "parsed", None):
+        result = response.parsed
 
-            if getattr(response, "parsed", None):
-                result = response.parsed
+        if isinstance(result, FoodVisionResult):
+            return result
 
-                if isinstance(result, FoodVisionResult):
-                    return result
+        return FoodVisionResult.model_validate(result)
 
-                return FoodVisionResult.model_validate(result)
+    return FoodVisionResult.model_validate_json(response.text)
 
-            return FoodVisionResult.model_validate_json(response.text)
-
-        except Exception as exc:
-            last_error = exc
-            error_text = str(exc).upper()
-
-            retryable = any(
-                code in error_text
-                for code in [
-                    "503",
-                    "UNAVAILABLE",
-                    "429",
-                    "RESOURCE_EXHAUSTED",
-                    "TIMEOUT",
-                    "DEADLINE",
-                ]
-            )
-
-            if retryable and attempt < 2:
-                time.sleep(2 ** attempt)
-                continue
-
-            raise RuntimeError(
-                f"Gemini food analysis failed: {last_error}"
-            ) from last_error
-
-    raise RuntimeError(f"Gemini food analysis failed: {last_error}")
 
 
 # ============================================================
@@ -446,11 +417,12 @@ def _usda_request(endpoint: str, params: dict):
         )
 
     params = dict(params)
-    params["api_key"] = USDA_API_KEY
+
 
     response = requests.get(
         f"{USDA_BASE_URL}/{endpoint.lstrip('/')}",
         params=params,
+        headers={"X-Api-Key":USDA_API_KEY},
         timeout=REQUEST_TIMEOUT,
     )
 
@@ -649,13 +621,15 @@ def _find_best_usda_food(
 
     candidates = {}
 
-    for term in unique_terms[:5]:
+    for term in unique_terms[:3]:
+        if candidates and USDA_API_KEY == "DEMO_KEY":
+            break
 
         try:
             foods = _search_usda(term)
 
         except Exception as exc:
-            print(f"[USDA] Search failed for '{term}': {exc}")
+            print(f"[USDA] Search failed for '{term}': {type(exc).__name__}")
             continue
 
         for food in foods:
@@ -694,8 +668,17 @@ def _find_best_usda_food(
         reverse=True,
     )
 
+    # Search responses often include every required nutrient already.
+    top = ranked[0]["food"]
+    try:
+        _calculate_nutrition(top, 100)
+    except LookupError:
+        pass
+    else:
+        return top
+
     # Fetch full details for the best few candidates.
-    best_candidates = ranked[:5]
+    best_candidates = ranked[:3]
 
     detailed_candidates = []
 
@@ -714,7 +697,7 @@ def _find_best_usda_food(
         except Exception as exc:
             print(
                 f"[USDA] Could not fetch details for "
-                f"{food.get('description')}: {exc}"
+                f"{food.get('description')}: {type(exc).__name__}"
             )
 
     if not detailed_candidates:
@@ -889,7 +872,7 @@ def detect_food(image_file_path: str) -> dict:
             "protein": 0,
             "carbs": 0,
             "fat": 0,
-            "notes": f"Invalid image file: {exc}",
+            "notes": f"Invalid image file: {type(exc).__name__}",
         }
 
     # --------------------------------------------------------
@@ -901,7 +884,7 @@ def detect_food(image_file_path: str) -> dict:
 
     except Exception as exc:
 
-        print(f"[Tool: food_detection] Gemini error: {exc}")
+        print(f"[Tool: food_detection] Gemini error: {type(exc).__name__}")
 
         return {
             "status": "error",
@@ -911,7 +894,7 @@ def detect_food(image_file_path: str) -> dict:
             "protein": 0,
             "carbs": 0,
             "fat": 0,
-            "notes": str(exc),
+            "notes": "Image analysis unavailable",
         }
 
     print(
@@ -968,7 +951,7 @@ def detect_food(image_file_path: str) -> dict:
 
     except Exception as exc:
 
-        print(f"[Tool: food_detection] USDA error: {exc}")
+        print(f"[Tool: food_detection] USDA error: {type(exc).__name__}")
 
         return {
             "status": "nutrition_lookup_error",
@@ -982,7 +965,7 @@ def detect_food(image_file_path: str) -> dict:
             "calorie_type": "USDA lookup failed",
             "notes": (
                 f"{vision.notes} "
-                f"USDA lookup failed: {exc}"
+                f"USDA lookup failed: {type(exc).__name__}"
             ),
         }
 
@@ -1013,7 +996,7 @@ def detect_food(image_file_path: str) -> dict:
 
         print(
             f"[Tool: food_detection] "
-            f"Nutrition calculation error: {exc}"
+            f"Nutrition calculation error: {type(exc).__name__}"
         )
 
         return {
@@ -1028,7 +1011,7 @@ def detect_food(image_file_path: str) -> dict:
             "carbs": 0,
             "fat": 0,
             "calorie_type": "USDA nutrition unavailable",
-            "notes": str(exc),
+            "notes": "Image analysis unavailable",
         }
 
     # --------------------------------------------------------
