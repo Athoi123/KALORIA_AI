@@ -32,28 +32,7 @@ create index if not exists idx_food_logs_user_id on public.food_logs(user_id);
 alter table public.profiles enable row level security;
 alter table public.food_logs enable row level security;
 
-create policy "Profiles are viewable by authenticated users"
-on public.profiles for select
-using (auth.role() = 'authenticated');
-
-create policy "Users can update their own profile"
-on public.profiles for update
-using (auth.uid() = id)
-with check (auth.uid() = id);
-
-create policy "Users can insert their own profile"
-on public.profiles for insert
-with check (auth.uid() = id);
-
-create policy "Users can view their own food logs"
-on public.food_logs for select
-using (auth.uid() = user_id or auth.email() = user_email);
-
-create policy "Users can insert their own food logs"
-on public.food_logs for insert
-with check (auth.uid() = user_id or auth.email() = user_email);
-
-create policy "Users can update their own food logs"
-on public.food_logs for update
-using (auth.uid() = user_id or auth.email() = user_email)
-with check (auth.uid() = user_id or auth.email() = user_email);
+-- Kaloria uses a server-side client with app-managed sessions.
+alter table public.profiles add column if not exists password_hash text;
+revoke all on public.profiles, public.food_logs from anon, authenticated;
+grant select, insert, update on public.profiles, public.food_logs to service_role;

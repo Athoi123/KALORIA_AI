@@ -1,7 +1,12 @@
-import base64
+import tempfile, secrets, time, jwt
+from pathlib import Path
+from fastapi import Request, Response, HTTPException
+from fastapi.responses import JSONResponse
+from tools.persistence import get_user_food_logs, StorageError, matches
+from pydantic import Field
 import os
 import re
-import uuid
+
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, UploadFile
@@ -14,7 +19,7 @@ import uvicorn
 load_dotenv()
 
 # Import the Navigation reasoning layer and specific tools as needed
-from navigation import route_request
+
 from tools.ai_responder import process_chat
 from tools.food_detection import detect_food
 from tools.calorie_estimator import estimate_calories
@@ -23,13 +28,13 @@ from tools.persistence import load_profile, save_food_log, save_profile, validat
 app = FastAPI(title="Kaloria AI", description="End-to-end Backend Server powering Kaloria")
 
 # Mount the static frontend directory
-app.mount("/static", StaticFiles(directory="frontend"), name="static")
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "frontend"), name="static")
 
 
 @app.get("/")
 def serve_dashboard():
     """Serve the interactive HTML dashboard."""
-    return FileResponse("frontend/index.html")
+    return FileResponse(Path(__file__).parent / "frontend/index.html")
 
 
 # --- API ENDPOINTS ---
@@ -37,47 +42,64 @@ def serve_dashboard():
 @app.post("/api/scan-food")
 async def scan_food_endpoint(file: UploadFile = File(...)):
     """Receives the uploaded image (multipart field 'file') and returns detect_food() output directly."""
-    print("[SCAN MEAL] Request received")
-    print(f"[SCAN MEAL] Uploaded filename: {file.filename}")
-    print(f"[SCAN MEAL] Content type: {file.content_type}")
-
-    img_bytes = await file.read()
-    if not img_bytes:
-        return {"status": "error", "message": "No image uploaded."}
-
-    os.makedirs(".tmp/food_images", exist_ok=True)
-    suffix = os.path.splitext(file.filename or "")[1].lower()
-    if suffix not in (".jpg", ".jpeg", ".png", ".webp"):
-        suffix = ".jpg"
-    temp_path = os.path.abspath(f".tmp/food_images/{uuid.uuid4().hex}{suffix}")
-
-    try:
-        with open(temp_path, "wb") as f:
-            f.write(img_bytes)
-        print(f"[SCAN MEAL] Temporary file: {temp_path}")
-        print(f"[SCAN MEAL] File exists: {os.path.exists(temp_path)}")
-        print("[SCAN MEAL] Calling detect_food(...)")
-        result = await run_in_threadpool(detect_food, temp_path)
-        print(f"[SCAN MEAL] Detector result: {result}")
-    except Exception as exc:
-        print(f"[SCAN MEAL] Exception: {exc}")
-        return {"status": "error", "message": f"Scan failed: {exc}"}
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-
+    image = await file.read(4_000_001)
+    if not image or len(image) > 4_000_000:
+        return {"status": "error", "message": "Choose an image under 4 MB."}
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / "meal.jpg"
+        target.write_bytes(image)
+        result = await run_in_threadpool(detect_food, str(target))
+    if result.get("status") in ("nutrition_lookup_error","nutrition_data_error"):
+        return {"status":result["status"], "message":"Nutrition unavailable. Try manual logging."}
+    if result.get("status") == "error":
+        return {"status": "error", "message": "Could not analyze this image. Try another photo or manual logging."}
     return result
 
 
 class ManualLogRequest(BaseModel):
     food_name: str
-    weight_g: int
+    weight_g: int = Field(gt=0)
 
 
 @app.post("/api/estimate-food")
 def estimate_food_endpoint(req: ManualLogRequest):
     result = estimate_calories(req.food_name, req.weight_g)
-    return {"status": "success", "data": {"food_name": req.food_name, "calories": result.get("calories", 0)}}
+    if result.get("error") or "calories" not in result:
+        return {"status":"error", "message":"No nutrition result. Check the food name or retry later."}
+    return {"status":"success", "data":{"food_name": req.food_name, **result}}
+
+
+SECRET = os.getenv("SESSION_SECRET") or (None if os.getenv("VERCEL") else secrets.token_hex(32))
+
+
+@app.exception_handler(StorageError)
+async def unavailable(request, exc):
+    return JSONResponse({"status":"error","message":"Account storage unavailable. Please retry later."}, status_code=503)
+
+
+def session_user(request):
+    if not SECRET:
+        raise StorageError()
+    try:
+        return jwt.decode(request.cookies.get("kaloria", ""), SECRET, algorithms=["HS256"],
+                          options={"require":["exp","sub","email"]})
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Please sign in again.")
+
+
+def signed_in(profile, response):
+    if not SECRET:
+        raise StorageError()
+    claims = {"sub": profile["id"], "email": profile["email"], "exp": int(time.time()) + 86400}
+    response.set_cookie("kaloria", jwt.encode(claims, SECRET, algorithm="HS256"),
+                        httponly=True, secure=bool(os.getenv("VERCEL")), samesite="lax", max_age=86400)
+    return {"status":"success","data":{k:profile.get(k) for k in ("email","name","age","weight","job","condition")}}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie("kaloria")
+    return {"status":"success"}
 
 
 class ProfileRequest(BaseModel):
@@ -91,7 +113,9 @@ class ProfileRequest(BaseModel):
 
 
 @app.post("/api/auth/register")
-def register_user(req: ProfileRequest):
+def register_user(req: ProfileRequest, response: Response):
+    if not SECRET:
+        raise StorageError()
     email = req.email.strip().lower()
     if not re.match(r"^[^@]+@[^@]+\.[^@]+$", email):
         return {"status": "error", "message": "Enter a valid email address."}
@@ -101,9 +125,7 @@ def register_user(req: ProfileRequest):
         return {"status": "error", "message": "An account with this email already exists."}
 
     saved = save_profile(req.model_dump())
-    profile = {**saved["profile"]}
-    profile.pop("password", None)
-    return {"status": "success", "data": profile}
+    return signed_in(saved["profile"], response)
 
 
 class LoginRequest(BaseModel):
@@ -112,45 +134,50 @@ class LoginRequest(BaseModel):
 
 
 @app.post("/api/auth/login")
-def login_user(req: LoginRequest):
-    email = req.email.strip().lower()
-    profile = load_profile(email)
-    if not profile:
-        return {"status": "error", "message": "No account found for this email."}
+def login_user(req: LoginRequest, response: Response):
+    profile = load_profile(req.email)
+    if not profile or not matches(profile, req.password):
+        return {"status":"error","message":"Incorrect login. Older accounts without a password hash need a verified reset."}
+    if not profile.get("password_hash"):
+        profile = save_profile(profile, update=True)["profile"]
+    return signed_in(profile, response)
 
-    if profile.get("password") != req.password:
-        return {"status": "error", "message": "Incorrect password."}
 
-    sanitized = {**profile}
-    sanitized.pop("password", None)
-    return {"status": "success", "data": sanitized}
+class ProfileEdit(ProfileRequest):
+    password: str = ""
 
 
 @app.post("/api/auth/update-profile")
-def update_user_profile(req: ProfileRequest):
-    email = req.email.strip().lower()
-    existing = load_profile(email)
-    if not existing:
-        return {"status": "error", "message": "Profile not found."}
+def update_user_profile(req: ProfileEdit, request: Request, response: Response):
+    user = session_user(request)
+    existing = load_profile(user["email"])
+    if not existing or existing["id"] != user["sub"] or existing["email"] != req.email.strip().lower():
+        raise HTTPException(403, "Account mismatch")
+    fields = req.model_dump(exclude={"password","email"})
+    updated = save_profile({**existing, **fields}, update=True)
+    return signed_in(updated["profile"], response)
 
-    updated = save_profile(req.model_dump())
-    profile = {**updated["profile"]}
-    profile.pop("password", None)
-    return {"status": "success", "data": profile}
+
+@app.get("/api/food-log")
+def history(request: Request):
+    return {"status":"success", "data":get_user_food_logs(session_user(request)["email"])}
 
 
 class FoodEntryRequest(BaseModel):
     user_email: str
     food_name: str
-    calories: int
+    calories: int = Field(ge=0)
     protein: int = 0
     carbs: int = 0
     fat: int = 0
 
 
 @app.post("/api/food-log")
-def save_food_entry(req: FoodEntryRequest):
-    saved = save_food_log(req.model_dump())
+def save_food_entry(req: FoodEntryRequest, request: Request):
+    user = session_user(request)
+    if user["email"] != req.user_email.strip().lower():
+        raise HTTPException(403, "Account mismatch")
+    saved = save_food_log({**req.model_dump(), "user_id":user["sub"]})
     return {"status": "success", "data": saved}
 
 
@@ -177,10 +204,13 @@ class DailyHealthRequest(BaseModel):
 
 
 @app.post("/api/daily-health")
-def daily_health_endpoint(req: DailyHealthRequest):
-    payload = {"flow": "daily_health", "user_id": req.user_id, "daily_target": req.daily_target}
-    result = route_request(payload)
-    return {"status": "success", "data": result, "message": f"Successfully calculated health target for {req.user_id}"}
+def daily_health_endpoint(req: DailyHealthRequest, request: Request):
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).date()
+    entries = history(request)["data"]
+    total = sum(row["calories"] for row in entries
+                if datetime.fromisoformat(row["logged_at"]).astimezone(timezone.utc).date() == today)
+    return {"status":"success","data":{"total_consumed":total,"remaining":max(0,req.daily_target-total)}}
 
 
 if __name__ == "__main__":
